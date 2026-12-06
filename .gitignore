@@ -17,5 +17,8 @@ ENV/
 .coverage
 htmlcov/
 
+# Dataset
+/data/
+
 # macOS
 .DS_Store
