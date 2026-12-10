@@ -154,3 +154,10 @@ class BayesianNaiveBayesKindClassifier:
     def predict(self, texts):
         """Return 0 for unkind and 1 for kind predictions."""
         return [int(kind > unkind) for unkind, kind in self.predict_proba(texts)]
+
+
+def main():
+    return None
+
+if __name__ == "__main__":
+    main()
