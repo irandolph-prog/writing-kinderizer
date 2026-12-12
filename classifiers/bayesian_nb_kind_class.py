@@ -1,4 +1,4 @@
-"""Bayesian Naive Bayes classifier for kind (1) and unkind (0) text."""
+"""Bayesian Naive Bayes classifier for kind (0) and unkind (1) text."""
 
 import math
 import re
@@ -58,7 +58,7 @@ class BayesianNaiveBayesKindClassifier:
         if len(texts) != len(labels) or not texts:
             raise ValueError("texts and labels must have the same nonzero length")
         if set(labels) != {0, 1}:
-            raise ValueError("labels must include both 0 (unkind) and 1 (kind)")
+            raise ValueError("labels must include both 0 (kind) and 1 (unkind)")
 
         token_counts = {0: Counter(), 1: Counter()}
         class_counts = Counter(labels)
@@ -99,7 +99,7 @@ class BayesianNaiveBayesKindClassifier:
         return self
 
     def predict_proba(self, texts):
-        """Return posterior mean (unkind, kind) probabilities for each string."""
+        """Return posterior mean (kind, unkind) probabilities for each string."""
         if not self._fitted:
             raise ValueError("classifier must be fitted before prediction")
 
@@ -152,8 +152,8 @@ class BayesianNaiveBayesKindClassifier:
         return probabilities
 
     def predict(self, texts):
-        """Return 0 for unkind and 1 for kind predictions."""
-        return [int(kind > unkind) for unkind, kind in self.predict_proba(texts)]
+        """Return 0 for kind and 1 for unkind predictions."""
+        return [int(unkind > kind) for kind, unkind in self.predict_proba(texts)]
 
 
 def main():

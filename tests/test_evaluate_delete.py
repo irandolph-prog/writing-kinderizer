@@ -21,12 +21,12 @@ from gst.evaluate_delete import (
 class KeywordClassifier:
     def predict_proba(self, texts):
         scores = [min(0.2 + 0.3 * text.count("awful"), 0.95) for text in texts]
-        return [(score, 1 - score) for score in scores]
+        return [(1 - score, score) for score in scores]
 
 
 class StyleClassifier:
     def predict_proba(self, texts):
-        return [(0.7 if "awful" in text else 0.1, 0.3 if "awful" in text else 0.9)
+        return [(0.3 if "awful" in text else 0.9, 0.7 if "awful" in text else 0.1)
                 for text in texts]
 
 
@@ -34,9 +34,9 @@ class EvaluateDeleteTests(unittest.TestCase):
     def test_matched_budgets_and_seeded_random_baseline(self):
         texts = ["awful awful nice", "awful kind words", "nice words"]
         lexicon, unseen = lexicon_scores(
-            ["awful awful cruel", "nice kind"], [0, 1]
+            ["awful awful cruel", "nice kind"], [1, 0]
         )
-        deleter = DeleteRetrieveGenerate(KeywordClassifier(), toxic_label=0)
+        deleter = DeleteRetrieveGenerate(KeywordClassifier(), toxic_label=1)
 
         def run():
             return make_outputs(
@@ -86,7 +86,7 @@ class EvaluateDeleteTests(unittest.TestCase):
             deleted_tokens("one", "two")
 
     def test_lexicon_ranks_unkind_words_higher(self):
-        scores, unseen = lexicon_scores(["awful awful", "kind kind"], [0, 1])
+        scores, unseen = lexicon_scores(["awful awful", "kind kind"], [1, 0])
         self.assertGreater(scores["awful"], scores["kind"])
         self.assertGreater(scores["awful"], unseen)
 
@@ -98,13 +98,13 @@ class EvaluateDeleteTests(unittest.TestCase):
 
     def test_cli_uses_unkind_test_rows_and_separate_bayesian_evaluator(self):
         train = [
-            {"tweet": "awful horrible", "Toxicity": "0"},
-            {"tweet": "nice kind", "Toxicity": "1"},
+            {"tweet": "awful horrible", "Toxicity": "1"},
+            {"tweet": "nice kind", "Toxicity": "0"},
         ]
         test = [
-            {"tweet": "awful", "Toxicity": "0"},
-            {"tweet": "awful horrible", "Toxicity": "0"},
-            {"tweet": "nice", "Toxicity": "1"},
+            {"tweet": "awful", "Toxicity": "1"},
+            {"tweet": "awful horrible", "Toxicity": "1"},
+            {"tweet": "nice", "Toxicity": "0"},
         ]
         fitted = []
 
@@ -123,7 +123,7 @@ class EvaluateDeleteTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as stdout:
             main(["--limit", "1", "--seed", "7", "--draws", "4", "--examples", "1"])
 
-        self.assertEqual(fitted, [(["awful horrible", "nice kind"], [0, 1], (4, 7))])
+        self.assertEqual(fitted, [(["awful horrible", "nice kind"], [1, 0], (4, 7))])
         output = stdout.getvalue()
         self.assertIn("Evaluating 1 held-out unkind tweets", output)
         self.assertIn("Separate Bayesian evaluator", output)

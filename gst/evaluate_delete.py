@@ -11,7 +11,7 @@ from gst.del_ret_gen import DeleteRetrieveGenerate, _WORD_PATTERN, score_toxicit
 from train_split import split_tweets
 
 
-TOXIC_LABEL = 0
+TOXIC_LABEL = 1
 
 
 def tokens(text):
@@ -33,8 +33,8 @@ def lexicon_scores(texts, labels, alpha=1.0):
     }
 
     def ratio(word):
-        return math.log((counts[0][word] + alpha) / denominators[0]) - math.log(
-            (counts[1][word] + alpha) / denominators[1]
+        return math.log((counts[1][word] + alpha) / denominators[1]) - math.log(
+            (counts[0][word] + alpha) / denominators[0]
         )
 
     return {word: ratio(word) for word in vocabulary}, ratio(None)
@@ -189,7 +189,7 @@ def read_rows(rows):
             raise ValueError("each row must contain a nonempty tweet")
         label = row.get("Toxicity")
         if label not in ("0", "1"):
-            raise ValueError(f"Toxicity must be 0 (unkind) or 1 (kind), got {label!r}")
+            raise ValueError(f"Toxicity must be 0 (kind) or 1 (unkind), got {label!r}")
         texts.append(text)
         labels.append(int(label))
     return texts, labels

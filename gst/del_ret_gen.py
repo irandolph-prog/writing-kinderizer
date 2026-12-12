@@ -210,9 +210,9 @@ def main():
         "that was cruel and hateful",
         "you are awful and cruel",
     ]
-    training_labels = [1, 1, 1, 0, 0, 0]
+    training_labels = [0, 0, 0, 1, 1, 1]
     classifier = NaiveBayesKindClassifier().fit(training_texts, training_labels)
-    drg = DeleteRetrieveGenerate(classifier, toxic_label=0)
+    drg = DeleteRetrieveGenerate(classifier, toxic_label=1)
 
     text = "that was cruel"
     skeleton = drg.delete_toks(text, max_deletions=2, threshold=0.5)

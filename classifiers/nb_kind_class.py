@@ -9,7 +9,7 @@ from collections import Counter
 
 class NaiveBayesKindClassifier:
 	"""
-	Multinomial Naive Bayes classifier; 0 means unkind and 1 means kind.
+	Multinomial Naive Bayes classifier; 1 means unkind and 0 means kind.
 	
 	members:
 		alpha: Positive finite Laplace smoothing parameter.
@@ -23,7 +23,7 @@ class NaiveBayesKindClassifier:
 		__init__(alpha=1.0): Initialize the classifier with a positive finite smoothing parameter.
 		_tokens(text): Tokenize text into case-folded word tokens.
 		fit(texts, labels): Learn token counts and class priors from labeled training data.
-		predict_proba(texts): Return (unkind, kind) probabilities for each input string.
+		predict_proba(texts): Return (kind, unkind) probabilities for each input string.
 		predict(texts): Return a binary label for each input string.
 	
 	"""
@@ -45,9 +45,9 @@ class NaiveBayesKindClassifier:
 		if len(texts) != len(labels) or not texts:
 			raise ValueError("texts and labels must have the same nonzero length")
 		if set(labels) != {0, 1}:
-			raise ValueError("labels must include both 0 (unkind) and 1 (kind)")
+			raise ValueError("labels must include both 0 (kind) and 1 (unkind)")
 
-		counts = {0: Counter(), 1: Counter()}   # Token counts for unkind (0) and kind (1) classes.
+		counts = {0: Counter(), 1: Counter()}   # Token counts for kind (0) and unkind (1) classes.
 		class_counts = Counter(labels)          # Number of training examples in each class.
 		for text, label in zip(texts, labels):
 			counts[label].update(self._tokens(text))
@@ -67,7 +67,7 @@ class NaiveBayesKindClassifier:
 		return self
 
 	def predict_proba(self, texts):
-		"""Return (unkind, kind) probabilities for each input string."""
+		"""Return (kind, unkind) probabilities for each input string."""
 		if not self._fitted:
 			raise ValueError("classifier must be fitted before prediction")
 
@@ -89,6 +89,6 @@ class NaiveBayesKindClassifier:
 		return probabilities
 
 	def predict(self, texts):
-		"""Return a binary label for each input string."""
-		return [int(kind > unkind) for unkind, kind in self.predict_proba(texts)]
+		"""Return 0 for kind and 1 for unkind predictions."""
+		return [int(unkind > kind) for kind, unkind in self.predict_proba(texts)]
 
