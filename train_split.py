@@ -1,4 +1,5 @@
 import csv
+import math
 import random
 from collections import defaultdict
 from pathlib import Path
@@ -8,6 +9,14 @@ rng = random.Random(25)
 tweets_by_class = defaultdict(list)
 
 def split_tweets(path='data/raw/toxic-tweets.csv', rand=25, train_fraction=0.8):
+    if (
+        isinstance(train_fraction, bool)
+        or not isinstance(train_fraction, (int, float))
+        or not math.isfinite(train_fraction)
+        or not 0 < train_fraction < 1
+    ):
+        raise ValueError('train_fraction must be a finite number between 0 and 1')
+
     rng = random.Random(rand)
     tweets_by_class = defaultdict(list)
 
@@ -19,7 +28,7 @@ def split_tweets(path='data/raw/toxic-tweets.csv', rand=25, train_fraction=0.8):
     test_tweets = []
     for label, tweets in sorted(tweets_by_class.items()):
         rng.shuffle(tweets)
-        train_count = int(len(tweets) * TRAIN_FRACTION)
+        train_count = int(len(tweets) * train_fraction)
         test_count = len(tweets) - train_count
         train_tweets.extend(tweets[:train_count])
         test_tweets.extend(tweets[train_count:])
