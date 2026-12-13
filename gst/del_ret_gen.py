@@ -12,10 +12,18 @@
 
 import math
 import re
+from collections import Counter, defaultdict
 from collections.abc import Iterable
+from typing import NamedTuple
 
 
-_WORD_PATTERN = re.compile(r"(?<!\w)[#@]?\w+(?:['’]\w+)*(?!\w)")
+_WORD_PATTERN = re.compile(r"(?:[#@]\w+|(?<!\w)\w+)(?:['’]\w+)*(?!\w)")
+
+
+class RetrievalMatch(NamedTuple):
+    tweet: str
+    skeleton: str
+    attributes: tuple[str, ...]
 
 
 def score_toxicity(texts, classifier, toxic_label):
@@ -63,6 +71,7 @@ class DeleteRetrieveGenerate:
         self.toxic_label = toxic_label
         if isinstance(toxic_label, bool) or toxic_label not in (0, 1):
             raise ValueError("toxic_label must be 0 or 1")
+        self._retrieval_index = None
 
     def score_toxicity(self, texts):
         """Score one text or a sequence of texts using the configured toxic label."""
@@ -78,11 +87,13 @@ class DeleteRetrieveGenerate:
             while start > 0 and text[start - 1].isspace():
                 start -= 1
 
-        candidate = text[:start] + text[end:]
+        separator = " " if start and end < len(text) else ""
+        candidate = text[:start] + separator + text[end:]
         candidate = re.sub(r"[ \t]+", " ", candidate).strip()
         candidate = re.sub(r"\s+([,.;!?])", r"\1", candidate)
         candidate = re.sub(r"(^|[\s([{])[,.;!?]+(?=\s|$)", r"\1", candidate)
-        candidate = re.sub(r"([([{])\s*([)\]}])", "", candidate)
+        candidate = re.sub(r"([([{])\s*([)\]}])", " ", candidate)
+        candidate = re.sub(r"[ \t]+", " ", candidate).strip()
         if not _WORD_PATTERN.search(candidate):
             return ""
         return candidate.strip()
@@ -100,6 +111,15 @@ class DeleteRetrieveGenerate:
 
         ``min_gain`` is the minimum toxicity-score reduction per removed word.
         """
+        skeleton, _ = self._delete_toks(
+            text, self.toxic_label, max_deletions, threshold, min_gain, max_span_tokens
+        )
+        return skeleton
+
+    def _delete_toks(
+        self, text, label, max_deletions, threshold, min_gain, max_span_tokens
+    ):
+        """Return the remaining text and removed phrases in their original order."""
         if not isinstance(text, str):
             raise TypeError("text must be a string")
         if (
@@ -121,8 +141,11 @@ class DeleteRetrieveGenerate:
 
         current_text = text
         removed_count = 0
+        original_spans = list(_WORD_PATTERN.finditer(text))
+        positions = list(range(len(original_spans)))
+        removed = []
         while removed_count < max_deletions:
-            current_score = self.score_toxicity(current_text)
+            current_score = score_toxicity(current_text, self.toxicity_model, label)
             if current_score <= threshold:
                 break
 
@@ -130,6 +153,7 @@ class DeleteRetrieveGenerate:
             remaining_budget = max_deletions - removed_count
             candidates = []
             candidate_sizes = []
+            candidate_starts = []
             for start_index in range(len(spans)):
                 for size in range(
                     1,
@@ -149,11 +173,12 @@ class DeleteRetrieveGenerate:
                     if candidate != current_text:
                         candidates.append(candidate)
                         candidate_sizes.append(size)
+                        candidate_starts.append(start_index)
 
             if not candidates:
                 break
 
-            candidate_scores = self.score_toxicity(candidates)
+            candidate_scores = score_toxicity(candidates, self.toxicity_model, label)
             best_index = max(
                 range(len(candidates)),
                 key=lambda index: (
@@ -169,18 +194,98 @@ class DeleteRetrieveGenerate:
             if gain_per_word <= min_gain:
                 break
 
+            start_index = candidate_starts[best_index]
+            size = candidate_sizes[best_index]
+            selected = positions[start_index:start_index + size]
+            group_start = previous = selected[0]
+            for position in selected[1:]:
+                if (
+                    position == previous + 1
+                    and text[original_spans[previous].end():original_spans[position].start()].isspace()
+                ):
+                    previous = position
+                    continue
+                removed.append((
+                    group_start,
+                    text[original_spans[group_start].start():original_spans[previous].end()],
+                ))
+                group_start = previous = position
+            removed.append((
+                group_start,
+                text[original_spans[group_start].start():original_spans[previous].end()],
+            ))
+            del positions[start_index:start_index + size]
             current_text = candidates[best_index]
-            removed_count += candidate_sizes[best_index]
+            removed_count += size
 
-        return current_text
+        return current_text, tuple(phrase for _, phrase in sorted(removed))
+
+    def fit_retrieval(
+        self, candidates, *, max_deletions=3, threshold=0.5, min_gain=0.02,
+        max_span_tokens=3,
+    ):
+        """Extract kind attributes and index remaining content from trusted kind tweets."""
+        if isinstance(candidates, str) or not isinstance(candidates, Iterable):
+            raise TypeError("candidates must be an iterable of strings")
+        candidates = list(candidates)
+        if not candidates:
+            raise ValueError("at least one candidate is required")
+        if any(not isinstance(text, str) for text in candidates):
+            raise TypeError("every candidate must be a string")
+        if any(not _WORD_PATTERN.search(text) for text in candidates):
+            raise ValueError("every candidate must contain a word token")
+        matches = []
+        counts = []
+        for text in candidates:
+            skeleton, attributes = self._delete_toks(
+                text, 1 - self.toxic_label, max_deletions, threshold, min_gain,
+                max_span_tokens,
+            )
+            count = Counter(
+                match.group().casefold() for match in _WORD_PATTERN.finditer(skeleton)
+            )
+            if count:
+                matches.append(RetrievalMatch(text, skeleton, attributes))
+                counts.append(count)
+        if not matches:
+            raise ValueError("no candidates have word tokens after attribute extraction")
+        document_frequency = Counter(token for count in counts for token in count)
+        idf = {
+            token: math.log((1 + len(matches)) / (1 + frequency)) + 1
+            for token, frequency in document_frequency.items()
+        }
+        postings = defaultdict(list)
+        for index, count in enumerate(counts):
+            weights = {token: frequency * idf[token] for token, frequency in count.items()}
+            norm = math.sqrt(sum(weight * weight for weight in weights.values()))
+            for token, weight in weights.items():
+                postings[token].append((index, weight / norm))
+        self._retrieval_index = (matches, idf, dict(postings))
+        return self
 
     def retrieve_candidate(self, skeleton, n=1):
-        """
-        Queries the tweets database, using the given skeleton; returns the closest matching tweet.
-        """
+        """Return up to n content matches and their extracted kind attributes.
 
-        # TODO: Implement the retrieval logic to find the closest matching tweet from the database based on the skeleton.
-        return None
+        Only candidates sharing a word token are returned; ties preserve input order.
+        """
+        if not isinstance(skeleton, str):
+            raise TypeError("skeleton must be a string")
+        if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+            raise ValueError("n must be a positive integer")
+        if self._retrieval_index is None:
+            raise ValueError("fit_retrieval must be called before retrieval")
+        matches, idf, postings = self._retrieval_index
+        counts = Counter(match.group().casefold() for match in _WORD_PATTERN.finditer(skeleton))
+        scores = defaultdict(float)
+        for token, frequency in counts.items():
+            if token in idf:
+                weight = frequency * idf[token]
+                for index, candidate_weight in postings[token]:
+                    scores[index] += weight * candidate_weight
+        return [
+            matches[index]
+            for index in sorted(scores, key=lambda index: (-scores[index], index))[:n]
+        ]
 
     def generate_kind(self, skeletonn, candidate):
         """
