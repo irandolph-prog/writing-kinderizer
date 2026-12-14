@@ -89,8 +89,13 @@ class BayesianNaiveBayesKindClassifier:
             draws=self.n_samples,
             random_seed=self.random_seed,
         )
-        class_probability_samples = posterior_draws[0]
-        word_probability_samples = posterior_draws[1] if vocabulary else None
+        class_probability_samples = np.asarray(posterior_draws[0]).reshape(
+            self.n_samples, 2
+        )
+        word_probability_samples = (
+            np.asarray(posterior_draws[1]).reshape(self.n_samples, 2, len(vocabulary))
+            if vocabulary else None
+        )
 
         self._vocabulary = vocabulary_indices
         self._class_probability_samples = class_probability_samples
