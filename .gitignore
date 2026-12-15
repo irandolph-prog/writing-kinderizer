@@ -19,7 +19,7 @@ htmlcov/
 
 # Dataset
 /data/
-/tmp/
+# /tmp/
 
 # macOS
 .DS_Store

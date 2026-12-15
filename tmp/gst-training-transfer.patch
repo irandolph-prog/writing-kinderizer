@@ -1,0 +1,596 @@
+diff --git a/README.md b/README.md
+index bee3060..72541ce 100644
+--- a/README.md
++++ b/README.md
+@@ -44,6 +44,24 @@ label = classify_original(gate, "Your original tweet")
+ 
+ The gate uses the Bayesian classifier's existing decision rule: unkind probability must be strictly greater than kind probability; a tie is kind. Errors are raised to the caller. The saved split metadata identifies the training rows and must also be used for subsequent validation, test evaluation, and retrieval-index construction. This step does not yet connect the gate to generation.
+ 
++## Train the guided generator
++
++Install the additional training dependencies in `cs159env` (which must already contain NumPy and PyMC), then use the same CSV and classifier artifacts:
++
++```sh
++python -m pip install -r requirements-gst.txt
++python -m gst.train_generator --data data/raw/toxic-tweets.csv \
++  --classifier-dir data/gst-classifiers --output-dir data/gst-generator
++```
++
++By default this downloads the pretrained Hugging Face `openai-gpt` GPT-1 checkpoint and its BPE tokenizer; it is not an OpenAI API model. Its fast tokenizer lowercases text, so capitalization is not preserved in the reconstruction target. The first run needs access to the checkpoint or a populated local Hugging Face cache. `--model` can specify a local GPT-1 checkpoint. Training uses CUDA if available, otherwise CPU. See `python -m gst.train_generator --help` for training and deletion settings; use the same deletion settings when subsequently preparing retrieval and inference inputs.
++
++The trainer verifies the CSV hash and the complete saved split, including duplicate isolation. It extracts skeletons and attributes for **both** classes using the saved deterministic NB deletion classifier; the BNB gate is not applied during reconstruction training. Only training rows supply replacement attributes. With a seeded random selection, `floor(training rows / 20)` examples each request same-class and opposite-class attributes from another training row. If a replacement pool is unavailable the original attributes are retained and the shortfall is reported; fewer than 20 training rows request no replacements. Validation uses its own unmodified attributes, and test rows are not used for extraction, replacement, training, or selection. Empty skeletons and attributes are retained and counted.
++
++The format is `[ATTRS] attributes [CONT_START] skeleton [START] original tweet [EOS]`, without a style marker. Prompt and padding tokens are masked from the loss, and EOS is trained. Inputs containing reserved marker strings or exceeding the effective context limit (default 512 tokens, including prompt and target) fail explicitly rather than being truncated. Attribute extraction uses this project's NB score-reduction heuristic rather than the paper's BERT-attention deletion.
++
++The output directory must be new. `best/` contains the model and tokenizer selected by minimum token-weighted validation reconstruction loss; `metadata.json` records split and classifier provenance, settings, extraction and replacement counts, and epoch losses. The split and model artifacts can contain sensitive dataset-derived information. If training fails after creating the directory, select a new output path or remove the incomplete directory before retrying. Seeds control sampling and initialization, but hardware and PyTorch operations can affect exact reproducibility. This step trains reconstruction only: gating, retrieval, generation and beam reranking are not yet integrated.
++
+ ## Evaluate the delete step
+ 
+ After setting up the dataset and activating `cs159env`, run:
+@@ -79,4 +97,4 @@ for match in matches:
+ 
+ Retrieval returns up to `n` `RetrievalMatch` records, ranked by word-level TF-IDF cosine similarity between the source and target skeletons, with ties in input order. Each record contains the original `tweet`, its content `skeleton`, and an `attributes` tuple of removed phrases in their original order. A candidate may have no extracted attributes. Candidates with empty content are skipped; fitting fails if none have content. Empty queries and queries with no shared words return an empty list. The tokenizer case-folds words and retains hashtags, mentions, and contractions, so lexical retrieval can miss semantically related tweets with different wording.
+ 
+-This follows the paper's content-based retrieval structure, but attribute extraction uses this project's classifier-score deletion heuristic, not the paper's BERT-attention method. Generation is not implemented.
+\ No newline at end of file
++This follows the paper's content-based retrieval structure, but attribute extraction uses this project's classifier-score deletion heuristic, not the paper's BERT-attention method. Inference generation is not implemented.
+\ No newline at end of file
+diff --git a/gst/train_generator.py b/gst/train_generator.py
+new file mode 100644
+index 0000000..0225a36
+--- /dev/null
++++ b/gst/train_generator.py
+@@ -0,0 +1,315 @@
++"""Fine-tune a guided OpenAI GPT reconstruction model using saved classifier splits."""
++
++import argparse
++import json
++import math
++import platform
++import random
++from collections import Counter
++from dataclasses import dataclass, replace
++from importlib.metadata import version
++from pathlib import Path
++
++from gst.del_ret_gen import DeleteRetrieveGenerate
++from train_split import DEFAULT_PATH, _read_groups
++
++
++MARKERS = ("[ATTRS]", "[CONT_START]", "[START]", "[EOS]", "[PAD]")
++DELETION_DEFAULTS = {
++    "max_deletions": 3, "threshold": 0.5, "min_gain": 0.02, "max_span_tokens": 3,
++}
++
++
++@dataclass(frozen=True)
++class Example:
++    row_index: int
++    label: int
++    text: str
++    skeleton: str
++    attributes: tuple[str, ...]
++
++
++def load_saved_rows(data_path, split):
++    """Validate the saved partition and return only training and validation rows."""
++    groups, source_hash = _read_groups(data_path)
++    if split["version"] != 1 or source_hash != split["source_sha256"]:
++        raise ValueError("CSV does not match the saved classifier split")
++    partitions = split["row_indices"]
++    names = ("train", "validation", "test")
++    rows = {index: row for group in groups for index, row in group["rows"]}
++    membership = {}
++    for name in names:
++        indices = partitions[name]
++        if not isinstance(indices, list) or not indices:
++            raise ValueError(f"saved {name} split must be a nonempty list")
++        for index in indices:
++            if isinstance(index, bool) or not isinstance(index, int) or index not in rows:
++                raise ValueError(f"invalid {name} row index: {index!r}")
++            if index in membership:
++                raise ValueError(f"row {index} occurs more than once in saved split")
++            membership[index] = name
++    if set(membership) != set(rows):
++        raise ValueError("saved split does not cover the source CSV")
++    for group in groups:
++        if len({membership[index] for index, _ in group["rows"]}) != 1:
++            raise ValueError("duplicate tweets cross saved split boundaries")
++    return {
++        name: [(index, rows[index]) for index in partitions[name]]
++        for name in ("train", "validation")
++    }
++
++
++def extract_examples(rows, classifier, deletion_settings):
++    drg = DeleteRetrieveGenerate(classifier, toxic_label=1)
++    examples = []
++    for index, row in rows:
++        text = row["tweet"]
++        if any(marker in text for marker in MARKERS):
++            raise ValueError(f"row {index} contains a reserved generator marker")
++        label = int(row["Toxicity"])
++        skeleton, attributes = drg._delete_toks(
++            text, label, **deletion_settings
++        )
++        examples.append(Example(index, label, text, skeleton, attributes))
++    return examples
++
++
++def replace_attributes(examples, seed):
++    """Replace floor(5%) each with same/opposite class attributes where possible."""
++    rng = random.Random(seed)
++    count = len(examples) // 20
++    selected = list(range(len(examples)))
++    rng.shuffle(selected)
++    pools = {label: [] for label in (0, 1)}
++    for index, example in enumerate(examples):
++        if example.attributes:
++            pools[example.label].append(index)
++    positions = {index: position for pool in pools.values()
++                 for position, index in enumerate(pool)}
++    result = list(examples)
++    report = {"requested_each": count, "same": 0, "opposite": 0,
++              "same_unavailable": 0, "opposite_unavailable": 0,
++              "pool_sizes": {str(label): len(pools[label]) for label in (0, 1)}}
++    for mode, indices in (("same", selected[:count]),
++                          ("opposite", selected[count:2 * count])):
++        for index in indices:
++            example = examples[index]
++            label = example.label if mode == "same" else 1 - example.label
++            pool = pools[label]
++            exclude = positions.get(index) if label == example.label else None
++            available = len(pool) - (exclude is not None)
++            if not available:
++                report[f"{mode}_unavailable"] += 1
++                continue
++            choice = rng.randrange(available)
++            if exclude is not None and choice >= exclude:
++                choice += 1
++            result[index] = replace(example, attributes=examples[pool[choice]].attributes)
++            report[mode] += 1
++    return result, report
++
++
++def encode_example(example, tokenizer, max_length):
++    """Encode the guided prompt and original target without truncation."""
++    token_ids = [tokenizer.convert_tokens_to_ids(marker) for marker in MARKERS]
++    if len(set(token_ids)) != len(MARKERS) or any(
++        token_id is None or token_id == tokenizer.unk_token_id for token_id in token_ids
++    ):
++        raise ValueError("tokenizer is missing distinct generator markers")
++    attrs, content, start, eos, _ = token_ids
++    encode = lambda text: tokenizer.encode(text, add_special_tokens=False)
++    prompt = ([attrs] + encode(" ".join(example.attributes)) + [content]
++              + encode(example.skeleton) + [start])
++    target = encode(example.text) + [eos]
++    ids = prompt + target
++    if len(ids) > max_length:
++        raise ValueError(
++            f"row {example.row_index} requires {len(ids)} tokens; limit is {max_length}"
++        )
++    return {"input_ids": ids, "labels": [-100] * len(prompt) + target}
++
++
++def collate_examples(examples, pad_id):
++    import torch
++
++    length = max(len(example["input_ids"]) for example in examples)
++    ids, masks, labels = [], [], []
++    for example in examples:
++        size = len(example["input_ids"])
++        padding = length - size
++        ids.append(example["input_ids"] + [pad_id] * padding)
++        masks.append([1] * size + [0] * padding)
++        labels.append(example["labels"] + [-100] * padding)
++    return {
++        "input_ids": torch.tensor(ids, dtype=torch.long),
++        "attention_mask": torch.tensor(masks, dtype=torch.long),
++        "labels": torch.tensor(labels, dtype=torch.long),
++    }
++
++
++def train_generator(
++    data_path, classifier_dir, output_dir, *, model_name="openai-gpt",
++    epochs=3, batch_size=4, learning_rate=5e-5, seed=25, max_length=512,
++    deletion_settings=None,
++):
++    import numpy as np
++    import torch
++    from torch.utils.data import DataLoader
++    from transformers import AutoModelForCausalLM, AutoTokenizer
++
++    from gst.classifier_artifacts import _sha256, load_classifiers
++
++    if (isinstance(epochs, bool) or not isinstance(epochs, int) or epochs < 1
++            or isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1
++            or isinstance(max_length, bool) or not isinstance(max_length, int)
++            or not 1 <= max_length <= 512
++            or isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2**32
++            or not math.isfinite(learning_rate) or learning_rate <= 0):
++        raise ValueError("invalid training settings")
++    output_dir = Path(output_dir)
++    if output_dir.exists():
++        raise FileExistsError(f"output directory already exists: {output_dir}")
++    classifier_dir = Path(classifier_dir)
++    with (classifier_dir / "metadata.json").open(encoding="utf-8") as source:
++        classifier_metadata = json.load(source)
++    _, classifier = load_classifiers(classifier_dir)
++    rows = load_saved_rows(data_path, classifier_metadata["split"])
++    settings = dict(DELETION_DEFAULTS if deletion_settings is None else deletion_settings)
++    original_train = extract_examples(rows["train"], classifier, settings)
++    validation = extract_examples(rows["validation"], classifier, settings)
++    train, noise_report = replace_attributes(original_train, seed)
++    counts = {
++        name: {
++            "examples": len(examples),
++            "empty_attributes": sum(not example.attributes for example in examples),
++            "empty_skeletons": sum(not example.skeleton for example in examples),
++            "classes": {str(label): sum(example.label == label for example in examples)
++                        for label in (0, 1)},
++        }
++        for name, examples in (("train", original_train), ("validation", validation))
++    }
++    print(f"Extraction: {json.dumps(counts, sort_keys=True)}")
++    print(f"Attribute replacement: {json.dumps(noise_report, sort_keys=True)}")
++
++    random.seed(seed)
++    np.random.seed(seed)
++    torch.manual_seed(seed)
++    if torch.cuda.is_available():
++        torch.cuda.manual_seed_all(seed)
++    tokenizer = AutoTokenizer.from_pretrained(model_name)
++    tokenizer.add_special_tokens({
++        "additional_special_tokens": list(MARKERS[:3]),
++        "eos_token": MARKERS[3], "pad_token": MARKERS[4],
++    })
++    model = AutoModelForCausalLM.from_pretrained(model_name)
++    if model.config.model_type != "openai-gpt":
++        raise ValueError("G-GST requires an OpenAI GPT (GPT-1) checkpoint")
++    model.resize_token_embeddings(len(tokenizer))
++    model.config.eos_token_id = tokenizer.eos_token_id
++    model.config.pad_token_id = tokenizer.pad_token_id
++    context_limit = min(max_length, model.config.n_positions)
++    encoded_train = [encode_example(example, tokenizer, context_limit) for example in train]
++    encoded_validation = [
++        encode_example(example, tokenizer, context_limit) for example in validation
++    ]
++
++    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
++    model.to(device)
++    generator = torch.Generator().manual_seed(seed)
++    collate = lambda batch: collate_examples(batch, tokenizer.pad_token_id)
++    train_loader = DataLoader(encoded_train, batch_size=batch_size, shuffle=True,
++                              generator=generator, collate_fn=collate)
++    val_loader = DataLoader(encoded_validation, batch_size=batch_size, shuffle=False,
++                            collate_fn=collate)
++    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
++    output_dir.mkdir(parents=False, exist_ok=False)
++    best_loss = float("inf")
++    best_epoch = None
++    history = []
++    for epoch in range(1, epochs + 1):
++        model.train()
++        for batch in train_loader:
++            batch = {key: value.to(device) for key, value in batch.items()}
++            optimizer.zero_grad(set_to_none=True)
++            loss = model(**batch).loss
++            if not torch.isfinite(loss):
++                raise ValueError(f"non-finite training loss in epoch {epoch}")
++            loss.backward()
++            optimizer.step()
++        model.eval()
++        total_loss, total_tokens = 0.0, 0
++        with torch.no_grad():
++            for batch in val_loader:
++                batch = {key: value.to(device) for key, value in batch.items()}
++                loss = model(**batch).loss
++                tokens = (batch["labels"][:, 1:] != -100).sum().item()
++                if not torch.isfinite(loss) or not tokens:
++                    raise ValueError(f"invalid validation loss in epoch {epoch}")
++                total_loss += loss.item() * tokens
++                total_tokens += tokens
++        validation_loss = total_loss / total_tokens
++        history.append({"epoch": epoch, "validation_loss": validation_loss})
++        print(f"Epoch {epoch}: validation reconstruction loss {validation_loss:.6f}")
++        if validation_loss < best_loss:
++            best_loss, best_epoch = validation_loss, epoch
++            best_dir = output_dir / "best"
++            model.save_pretrained(best_dir, safe_serialization=True)
++            tokenizer.save_pretrained(best_dir)
++    metadata = {
++        "version": 1,
++        "model": model_name,
++        "model_revision": getattr(model.config, "_commit_hash", None),
++        "settings": {
++            "epochs": epochs, "batch_size": batch_size, "learning_rate": learning_rate,
++            "seed": seed, "max_length": max_length, "effective_context_limit": context_limit,
++            "deletion": settings,
++        },
++        "classifier_metadata_sha256": _sha256(classifier_dir / "metadata.json"),
++        "classifier_sha256": classifier_metadata["sha256"],
++        "split": classifier_metadata["split"],
++        "extraction": counts,
++        "attribute_replacement": noise_report,
++        "best_epoch": best_epoch,
++        "best_validation_loss": best_loss,
++        "history": history,
++        "versions": {
++            "python": platform.python_version(), "numpy": version("numpy"),
++            "torch": version("torch"), "transformers": version("transformers"),
++        },
++    }
++    with (output_dir / "metadata.json").open("x", encoding="utf-8") as output:
++        json.dump(metadata, output, indent=2, allow_nan=False)
++        output.write("\n")
++    return metadata
++
++
++def main(argv=None):
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--data", default=DEFAULT_PATH)
++    parser.add_argument("--classifier-dir", required=True)
++    parser.add_argument("--output-dir", required=True)
++    parser.add_argument("--model", default="openai-gpt")
++    parser.add_argument("--epochs", type=int, default=3)
++    parser.add_argument("--batch-size", type=int, default=4)
++    parser.add_argument("--learning-rate", type=float, default=5e-5)
++    parser.add_argument("--seed", type=int, default=25)
++    parser.add_argument("--max-length", type=int, default=512)
++    parser.add_argument("--max-deletions", type=int, default=3)
++    parser.add_argument("--threshold", type=float, default=0.5)
++    parser.add_argument("--min-gain", type=float, default=0.02)
++    parser.add_argument("--max-span-tokens", type=int, default=3)
++    args = parser.parse_args(argv)
++    train_generator(
++        args.data, args.classifier_dir, args.output_dir, model_name=args.model,
++        epochs=args.epochs, batch_size=args.batch_size, learning_rate=args.learning_rate,
++        seed=args.seed, max_length=args.max_length,
++        deletion_settings={
++            "max_deletions": args.max_deletions, "threshold": args.threshold,
++            "min_gain": args.min_gain, "max_span_tokens": args.max_span_tokens,
++        },
++    )
++    print(f"Saved best reconstruction checkpoint to {args.output_dir}/best")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/requirements-gst.txt b/requirements-gst.txt
+new file mode 100644
+index 0000000..2993c8f
+--- /dev/null
++++ b/requirements-gst.txt
+@@ -0,0 +1,3 @@
++# Install in the existing cs159env alongside its NumPy and PyMC dependencies.
++torch>=2.2,<3
++transformers==4.46.3
+diff --git a/tests/test_train_generator.py b/tests/test_train_generator.py
+new file mode 100644
+index 0000000..303f226
+--- /dev/null
++++ b/tests/test_train_generator.py
+@@ -0,0 +1,222 @@
++import csv
++import importlib.util
++import json
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++from gst.train_generator import (
++    DELETION_DEFAULTS,
++    MARKERS,
++    Example,
++    encode_example,
++    extract_examples,
++    load_saved_rows,
++    replace_attributes,
++)
++from train_split import split_tweets_three_way
++
++
++HAS_TRAINING_DEPS = all(
++    importlib.util.find_spec(name) is not None
++    for name in ("numpy", "pymc", "torch", "transformers", "tokenizers")
++)
++HAS_TOKENIZER_DEPS = all(
++    importlib.util.find_spec(name) is not None for name in ("transformers", "tokenizers")
++)
++
++
++def make_tokenizer(checkpoint):
++    from transformers import OpenAIGPTTokenizerFast
++
++    chars = "abcdefghijklmnopqrstuvwxyz0123456789"
++    vocab = {"<unk>": 0}
++    for char in chars:
++        vocab[char] = len(vocab)
++        vocab[char + "</w>"] = len(vocab)
++    (checkpoint / "vocab.json").write_text(json.dumps(vocab), encoding="utf-8")
++    (checkpoint / "merges.txt").write_text("#version: 0.2\n", encoding="utf-8")
++    return OpenAIGPTTokenizerFast(
++        vocab_file=str(checkpoint / "vocab.json"),
++        merges_file=str(checkpoint / "merges.txt"), unk_token="<unk>",
++    )
++
++
++class FakeTokenizer:
++    unk_token_id = 0
++
++    def __init__(self):
++        self.vocab = {marker: index + 1 for index, marker in enumerate(MARKERS)}
++
++    def convert_tokens_to_ids(self, token):
++        return self.vocab.get(token, self.unk_token_id)
++
++    def encode(self, text, add_special_tokens=False):
++        self.assert_no_special = not add_special_tokens
++        return [100 + len(word) for word in text.split()]
++
++
++class GeneratorPreparationTests(unittest.TestCase):
++    def test_format_masks_prompt_and_includes_eos(self):
++        example = Example(7, 1, "original text", "content", ("good", "kind words"))
++        tokenizer = FakeTokenizer()
++        encoded = encode_example(example, tokenizer, 12)
++        self.assertEqual(encoded["input_ids"], [1, 104, 104, 105, 2, 107, 3, 108, 104, 4])
++        self.assertEqual(encoded["labels"], [-100] * 7 + [108, 104, 4])
++        self.assertTrue(tokenizer.assert_no_special)
++        with self.assertRaisesRegex(ValueError, "row 7 requires 10 tokens"):
++            encode_example(example, tokenizer, 9)
++
++    def test_empty_parts_and_missing_marker(self):
++        tokenizer = FakeTokenizer()
++        encoded = encode_example(Example(0, 0, "a", "", ()), tokenizer, 5)
++        self.assertEqual(encoded["input_ids"], [1, 2, 3, 101, 4])
++        self.assertEqual(encoded["labels"], [-100, -100, -100, 101, 4])
++        del tokenizer.vocab["[START]"]
++        with self.assertRaisesRegex(ValueError, "missing distinct"):
++            encode_example(Example(0, 0, "a", "", ()), tokenizer, 5)
++
++    def test_replacements_are_seeded_disjoint_and_preserve_targets(self):
++        examples = [
++            Example(i, i % 2, f"text {i}", f"skeleton {i}", (f"{i}",))
++            for i in range(100)
++        ]
++        result, report = replace_attributes(examples, 41)
++        self.assertEqual((result, report), replace_attributes(examples, 41))
++        self.assertEqual((report["same"], report["opposite"]), (5, 5))
++        self.assertEqual((report["same_unavailable"], report["opposite_unavailable"]), (0, 0))
++        changes = [i for i in range(100) if result[i].attributes != examples[i].attributes]
++        self.assertEqual(len(changes), 10)
++        self.assertEqual(sum(int(result[i].attributes[0]) % 2 == i % 2 for i in changes), 5)
++        for before, after in zip(examples, result):
++            self.assertEqual((before.text, before.label, before.skeleton),
++                             (after.text, after.label, after.skeleton))
++
++    def test_empty_pools_and_small_dataset_are_reported(self):
++        examples = [Example(i, i % 2, str(i), "", ()) for i in range(40)]
++        result, report = replace_attributes(examples, 2)
++        self.assertEqual(result, examples)
++        self.assertEqual(report["requested_each"], 2)
++        self.assertEqual((report["same_unavailable"], report["opposite_unavailable"]), (2, 2))
++        _, small = replace_attributes(examples[:19], 2)
++        self.assertEqual(small["requested_each"], 0)
++        only_one = [Example(i, 0, str(i), "", ("one",) if i == 0 else ())
++                    for i in range(40)]
++        _, singleton = replace_attributes(only_one, 4)
++        self.assertEqual(singleton["opposite_unavailable"], 2)
++
++    def test_extraction_passes_both_labels_and_rejects_reserved_markers(self):
++        rows = [(0, {"tweet": "kind", "Toxicity": "0"}),
++                (1, {"tweet": "mean", "Toxicity": "1"})]
++        with patch("gst.train_generator.DeleteRetrieveGenerate._delete_toks",
++                   return_value=("", ("attribute",))) as delete:
++            result = extract_examples(rows, object(), DELETION_DEFAULTS)
++        self.assertEqual([example.label for example in result], [0, 1])
++        self.assertEqual([call.args[1] for call in delete.call_args_list], [0, 1])
++        with self.assertRaisesRegex(ValueError, "reserved"):
++            extract_examples([(2, {"tweet": "[START] hi", "Toxicity": "0"})],
++                             object(), DELETION_DEFAULTS)
++
++    def test_saved_split_validation_and_duplicate_isolation(self):
++        with tempfile.TemporaryDirectory() as directory:
++            data = Path(directory) / "data.csv"
++            with data.open("w", newline="", encoding="utf-8") as output:
++                writer = csv.DictWriter(output, fieldnames=["Toxicity", "tweet"])
++                writer.writeheader()
++                for label in (0, 1):
++                    for index in range(6):
++                        writer.writerow({"Toxicity": label, "tweet": f"{label} text {index}"})
++                writer.writerow({"Toxicity": 0, "tweet": "0  TEXT  0"})
++            split = split_tweets_three_way(data).provenance
++            rows = load_saved_rows(data, split)
++            self.assertEqual(set(rows), {"train", "validation"})
++            for name in rows:
++                self.assertEqual([i for i, _ in rows[name]], split["row_indices"][name])
++            duplicate_split = json.loads(json.dumps(split))
++            source = next(name for name, indices in duplicate_split["row_indices"].items()
++                          if 12 in indices)
++            target = "test" if source != "test" else "train"
++            duplicate_split["row_indices"][source].remove(12)
++            duplicate_split["row_indices"][target].append(12)
++            with self.assertRaisesRegex(ValueError, "duplicate tweets"):
++                load_saved_rows(data, duplicate_split)
++            bad = json.loads(json.dumps(split))
++            bad["row_indices"]["train"].append(bad["row_indices"]["test"][0])
++            with self.assertRaisesRegex(ValueError, "more than once"):
++                load_saved_rows(data, bad)
++            data.write_text(data.read_text() + "\n", encoding="utf-8")
++            with self.assertRaisesRegex(ValueError, "does not match"):
++                load_saved_rows(data, split)
++
++
++@unittest.skipUnless(HAS_TOKENIZER_DEPS, "Transformers tokenizer dependencies required")
++class GeneratorTokenizerTests(unittest.TestCase):
++    def test_real_gpt_tokenizer_markers_and_reload(self):
++        from transformers import AutoTokenizer
++
++        with tempfile.TemporaryDirectory() as directory:
++            checkpoint = Path(directory)
++            tokenizer = make_tokenizer(checkpoint)
++            tokenizer.add_special_tokens({
++                "additional_special_tokens": list(MARKERS[:3]),
++                "eos_token": MARKERS[3], "pad_token": MARKERS[4],
++            })
++            tokenizer.save_pretrained(checkpoint)
++            tokenizer = AutoTokenizer.from_pretrained(checkpoint)
++            example = Example(7, 0, "nice words", "words", ("nice",))
++            encoded = encode_example(example, tokenizer, 64)
++            prompt_end = encoded["input_ids"].index(tokenizer.convert_tokens_to_ids("[START]"))
++            self.assertEqual(encoded["labels"][:prompt_end + 1], [-100] * (prompt_end + 1))
++            self.assertEqual(encoded["labels"][prompt_end + 1:-1],
++                             tokenizer.encode(example.text, add_special_tokens=False))
++            self.assertEqual(encoded["labels"][-1], tokenizer.eos_token_id)
++
++
++@unittest.skipUnless(HAS_TRAINING_DEPS, "PyTorch and Transformers training dependencies required")
++class GeneratorSmokeTests(unittest.TestCase):
++    def test_tiny_local_gpt_checkpoint_trains_and_reloads(self):
++        from transformers import OpenAIGPTConfig, OpenAIGPTLMHeadModel, OpenAIGPTTokenizerFast
++
++        from gst.classifier_artifacts import train_classifiers
++        from gst.train_generator import collate_examples, train_generator
++
++        with tempfile.TemporaryDirectory() as directory:
++            root = Path(directory)
++            checkpoint = root / "initial"
++            checkpoint.mkdir()
++            tokenizer = make_tokenizer(checkpoint)
++            tokenizer.save_pretrained(checkpoint)
++            OpenAIGPTLMHeadModel(OpenAIGPTConfig(
++                vocab_size=len(tokenizer), n_positions=64, n_ctx=64,
++                n_embd=16, n_layer=1, n_head=2,
++            )).save_pretrained(checkpoint)
++            data = root / "tweets.csv"
++            with data.open("w", newline="", encoding="utf-8") as output:
++                writer = csv.DictWriter(output, fieldnames=["Toxicity", "tweet"])
++                writer.writeheader()
++                for label in (0, 1):
++                    for index in range(10):
++                        writer.writerow({"Toxicity": label, "tweet": f"word{label} {index}"})
++            classifiers = root / "classifiers"
++            train_classifiers(data, classifiers, draws=1)
++            output = root / "generator"
++            result = train_generator(data, classifiers, output, model_name=str(checkpoint),
++                                     epochs=2, batch_size=4, max_length=64)
++            self.assertEqual(result["best_validation_loss"],
++                             min(item["validation_loss"] for item in result["history"]))
++            reloaded = OpenAIGPTLMHeadModel.from_pretrained(output / "best")
++            restored_tokenizer = OpenAIGPTTokenizerFast.from_pretrained(output / "best")
++            self.assertEqual(reloaded.config.vocab_size, len(restored_tokenizer))
++            self.assertEqual(restored_tokenizer.eos_token, "[EOS]")
++            examples = [encode_example(Example(1, 0, "word", "", ()), restored_tokenizer, 64),
++                        encode_example(Example(2, 0, "word longer", "", ()), restored_tokenizer, 64)]
++            batch = collate_examples(examples, restored_tokenizer.pad_token_id)
++            self.assertEqual(batch["attention_mask"][0, -1].item(), 0)
++            self.assertEqual(batch["labels"][0, -1].item(), -100)
++            self.assertTrue(reloaded(**batch).loss.isfinite().item())
++            self.assertEqual(json.loads((output / "metadata.json").read_text()), result)
++
++
++if __name__ == "__main__":
++    unittest.main()
+END_PATCH
