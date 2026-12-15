@@ -35,9 +35,7 @@ def _read_groups(path):
             raise ValueError(f"row {index + 2} must contain a nonempty tweet")
         if label not in ("0", "1"):
             raise ValueError(f"row {index + 2} must have Toxicity 0 or 1")
-        key = " ".join(text.split()).casefold()
-        if key in groups and groups[key]["label"] != label:
-            raise ValueError(f"conflicting labels for duplicate tweet at row {index + 2}")
+        key = (" ".join(text.split()).casefold(), label)
         if key not in groups:
             groups[key] = {"label": label, "rows": []}
         groups[key]["rows"].append((index, row))
@@ -94,7 +92,7 @@ def _split(path, rand, fractions, *, require_stratification=False):
     return partitions, source_sha256, class_counts
 
 def split_tweets(path=DEFAULT_PATH, rand=25, train_fraction=TRAIN_FRACTION):
-    """Return duplicate-safe train and test rows, stratified approximately by class."""
+    """Return train and test rows, keeping same-label duplicate tweets together."""
     _validate_fraction(train_fraction, "train_fraction")
     partitions, _, class_counts = _split(path, rand, (train_fraction, 1 - train_fraction))
     for label, (train_count, test_count) in class_counts.items():
@@ -137,7 +135,7 @@ def split_tweets_three_way(
         "source_sha256": source_sha256,
         "seed": rand,
         "fractions": dict(zip(names, fractions)),
-        "duplicate_key": "casefolded whitespace-normalized tweet",
+        "duplicate_key": "casefolded whitespace-normalized tweet and Toxicity",
         "row_indices": {
             name: [index for index, _ in partition]
             for name, partition in zip(names, partitions)

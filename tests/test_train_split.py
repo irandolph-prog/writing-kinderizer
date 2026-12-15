@@ -113,13 +113,31 @@ class TrainSplitTests(unittest.TestCase):
         )
         self.assertNotEqual(splits.provenance["row_indices"], other_seed.provenance["row_indices"])
 
-    def test_split_rejects_conflicting_duplicate_labels(self):
+    def test_splits_preserve_conflicting_duplicate_labels(self):
         rows = self.rows()
         rows.append({"idx": "conflict", "Toxicity": "1", "tweet": "CLASS 0 TWEET 0"})
         self.write_rows(rows)
-        for split in (split_tweets, split_tweets_three_way):
-            with self.subTest(split=split), self.assertRaisesRegex(ValueError, "conflicting labels"):
-                split(self.path)
+
+        train, test = split_tweets(self.path)
+        self.assertEqual(len(train) + len(test), len(rows))
+        conflict_labels = {
+            row["Toxicity"]
+            for row in train + test
+            if " ".join(row["tweet"].split()).casefold() == "class 0 tweet 0"
+        }
+        self.assertEqual(conflict_labels, {"0", "1"})
+        self.assertEqual({row["Toxicity"] for row in train}, {"0", "1"})
+        self.assertEqual({row["Toxicity"] for row in test}, {"0", "1"})
+
+        splits = split_tweets_three_way(self.path)
+        self.assertEqual(
+            sum(len(getattr(splits, name)) for name in ("train", "validation", "test")),
+            len(rows),
+        )
+        self.assertEqual(
+            splits.provenance["duplicate_key"],
+            "casefolded whitespace-normalized tweet and Toxicity",
+        )
 
     def test_three_way_rejects_insufficient_class_groups(self):
         self.write_rows(self.rows(2))
