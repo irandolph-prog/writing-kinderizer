@@ -17,7 +17,7 @@ splits = split_tweets_three_way(
 train_tweets, validation_tweets, test_tweets = splits[:3]
 ```
 
-The manifest records the source file's SHA-256, seed, requested fractions, class counts, and zero-based data-row indices for each split. It is created only if it does not already exist. Preserve it and the exact source CSV to reproduce or audit the split. Tweets are grouped by case-folding and normalizing whitespace, without changing their original text. Conflicting labels for a group are rejected. Each class must have at least three distinct groups; grouped duplicates mean actual proportions can differ from requested fractions. Only training rows should be used to fit classifiers and build the retrieval index; use validation for model selection and test only for final evaluation.
+The manifest records the source file's SHA-256, seed, requested fractions, class counts, and zero-based data-row indices for each split. It is created only if it does not already exist. Preserve it and the exact source CSV to reproduce or audit the split. Tweet text is grouped by case-folding and whitespace normalization without changing the original text; the toxicity label is also part of the grouping key. Same-label duplicates stay together, while identical text with conflicting labels is split as separate class-specific groups. Each class must have at least three distinct groups; grouped duplicates mean actual proportions can differ from requested fractions. Only training rows should be used to fit classifiers and build the retrieval index; use validation for model selection and test only for final evaluation.
 
 The existing `split_tweets` still returns two lists, but now honors `train_fraction` and keeps duplicate groups together. Its membership may therefore differ from earlier runs and from the three-way split, even with the same seed. Do not mix artifacts from these different splits when evaluating generation.
 
@@ -42,7 +42,7 @@ label = classify_original(gate, "Your original tweet")
 # 0 = kind; 1 = unkind
 ```
 
-The gate uses the Bayesian classifier's existing decision rule: unkind probability must be strictly greater than kind probability; a tie is kind. Errors are raised to the caller. The saved split metadata identifies the training rows and must also be used for subsequent validation, test evaluation, and retrieval-index construction. This step does not yet connect the gate to generation.
+The gate uses the Bayesian classifier's existing decision rule: unkind probability must be strictly greater than kind probability; a tie is kind. Errors are raised to the caller. The saved split metadata identifies the training rows and must also be used for subsequent validation, test evaluation, and retrieval-index construction.
 
 ## Train the guided generator
 
@@ -60,7 +60,25 @@ The trainer verifies the CSV hash and the complete saved split, including duplic
 
 The format is `[ATTRS] attributes [CONT_START] skeleton [START] original tweet [EOS]`, without a style marker. Prompt and padding tokens are masked from the loss, and EOS is trained. Inputs containing reserved marker strings fail explicitly. Training and validation examples exceeding the effective context limit (default 512 tokens, including prompt and target) are excluded and recorded by zero-based row index and required token count; overlength test examples fail rather than being silently dropped or truncated. If replacement attributes would make a training example too long, the example's original attributes are retained and the fallback is recorded. Attribute extraction uses this project's NB score-reduction heuristic rather than the paper's BERT-attention deletion.
 
-The output directory must be new. `best/` contains the model and tokenizer selected by minimum token-weighted validation reconstruction loss; `metadata.json` records split and classifier provenance, settings, extraction and replacement counts, and epoch losses. The split and model artifacts can contain sensitive dataset-derived information. If training fails after creating the directory, select a new output path or remove the incomplete directory before retrying. Seeds control sampling and initialization, but hardware and PyTorch operations can affect exact reproducibility. This step trains reconstruction only: gating, retrieval, generation and beam reranking are not yet integrated.
+The output directory must be new. `best/` contains the model and tokenizer selected by minimum token-weighted validation reconstruction loss; `metadata.json` records split and classifier provenance, settings, extraction and replacement counts, and epoch losses. The split and model artifacts can contain sensitive dataset-derived information. If training fails after creating the directory, select a new output path or remove the incomplete directory before retrying. Seeds control sampling and initialization, but hardware and PyTorch operations can affect exact reproducibility. Training itself is reconstruction-only; the next section composes the trained pieces for inference.
+
+## Run style transfer
+
+After creating both artifact directories above, load the integrated pipeline:
+
+```python
+from gst.style_transfer import load_style_transfer
+
+pipeline = load_style_transfer(
+    "data/raw/toxic-tweets.csv",
+    "data/gst-classifiers",
+    "data/gst-generator",
+)
+result = pipeline.transfer("A tweet to transform")
+print(result.text)
+```
+
+The saved gate returns kind-labeled inputs unchanged. For unkind inputs, the pipeline deletes classifier-selected spans, retrieves kind attributes from training examples, and beam-decodes the reconstruction model. Generated and retrieved candidates must pass the kind gate and retain minimum lexical overlap (default 0.2 multiset Jaccard) with the source skeleton; deletion-only fallbacks must pass the gate. If no candidate passes, it raises `NoKindRewriteError`. The gate and lexical overlap are model checks, not guarantees of human-perceived kindness or meaning. Run [style_transfer.ipynb](style_transfer.ipynb) for the held-out end-to-end checks; it prints no original unkind example.
 
 ## Evaluate the delete step
 
@@ -97,4 +115,4 @@ for match in matches:
 
 Retrieval returns up to `n` `RetrievalMatch` records, ranked by word-level TF-IDF cosine similarity between the source and target skeletons, with ties in input order. Each record contains the original `tweet`, its content `skeleton`, and an `attributes` tuple of removed phrases in their original order. A candidate may have no extracted attributes. Candidates with empty content are skipped; fitting fails if none have content. Empty queries and queries with no shared words return an empty list. The tokenizer case-folds words and retains hashtags, mentions, and contractions, so lexical retrieval can miss semantically related tweets with different wording.
 
-This follows the paper's content-based retrieval structure, but attribute extraction uses this project's classifier-score deletion heuristic, not the paper's BERT-attention method. Inference generation is not implemented.
+This follows the paper's content-based retrieval structure, but attribute extraction uses this project's classifier-score deletion heuristic, not the paper's BERT-attention method. The retrieval index is composed with the classifier gate and trained reconstruction model by `gst.style_transfer`; this remains a baseline rather than a guarantee of semantic preservation.
