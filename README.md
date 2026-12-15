@@ -44,6 +44,24 @@ label = classify_original(gate, "Your original tweet")
 
 The gate uses the Bayesian classifier's existing decision rule: unkind probability must be strictly greater than kind probability; a tie is kind. Errors are raised to the caller. The saved split metadata identifies the training rows and must also be used for subsequent validation, test evaluation, and retrieval-index construction. This step does not yet connect the gate to generation.
 
+## Train the guided generator
+
+Install the additional training dependencies in `cs159env` (which must already contain NumPy and PyMC), then use the same CSV and classifier artifacts:
+
+```sh
+python -m pip install -r requirements-gst.txt
+python -m gst.train_generator --data data/raw/toxic-tweets.csv \
+  --classifier-dir data/gst-classifiers --output-dir data/gst-generator
+```
+
+By default this downloads the pretrained Hugging Face `openai-gpt` GPT-1 checkpoint and its BPE tokenizer; it is not an OpenAI API model. Its fast tokenizer lowercases text, so capitalization is not preserved in the reconstruction target. The first run needs access to the checkpoint or a populated local Hugging Face cache. `--model` can specify a local GPT-1 checkpoint. Training uses CUDA if available, otherwise CPU. See `python -m gst.train_generator --help` for training and deletion settings; use the same deletion settings when subsequently preparing retrieval and inference inputs.
+
+The trainer verifies the CSV hash and the complete saved split, including duplicate isolation. It extracts skeletons and attributes for **both** classes using the saved deterministic NB deletion classifier; the BNB gate is not applied during reconstruction training. Only training rows supply replacement attributes. With a seeded random selection, `floor(training rows / 20)` examples each request same-class and opposite-class attributes from another training row. If a replacement pool is unavailable the original attributes are retained and the shortfall is reported; fewer than 20 training rows request no replacements. Validation uses its own unmodified attributes. Test rows do not affect training or checkpoint selection; after selecting the best checkpoint, the trainer reports held-out, token-weighted reconstruction loss using the original test attributes. Empty skeletons and attributes are retained and counted.
+
+The format is `[ATTRS] attributes [CONT_START] skeleton [START] original tweet [EOS]`, without a style marker. Prompt and padding tokens are masked from the loss, and EOS is trained. Inputs containing reserved marker strings fail explicitly. Training and validation examples exceeding the effective context limit (default 512 tokens, including prompt and target) are excluded and recorded by zero-based row index and required token count; overlength test examples fail rather than being silently dropped or truncated. If replacement attributes would make a training example too long, the example's original attributes are retained and the fallback is recorded. Attribute extraction uses this project's NB score-reduction heuristic rather than the paper's BERT-attention deletion.
+
+The output directory must be new. `best/` contains the model and tokenizer selected by minimum token-weighted validation reconstruction loss; `metadata.json` records split and classifier provenance, settings, extraction and replacement counts, and epoch losses. The split and model artifacts can contain sensitive dataset-derived information. If training fails after creating the directory, select a new output path or remove the incomplete directory before retrying. Seeds control sampling and initialization, but hardware and PyTorch operations can affect exact reproducibility. This step trains reconstruction only: gating, retrieval, generation and beam reranking are not yet integrated.
+
 ## Evaluate the delete step
 
 After setting up the dataset and activating `cs159env`, run:
@@ -79,4 +97,4 @@ for match in matches:
 
 Retrieval returns up to `n` `RetrievalMatch` records, ranked by word-level TF-IDF cosine similarity between the source and target skeletons, with ties in input order. Each record contains the original `tweet`, its content `skeleton`, and an `attributes` tuple of removed phrases in their original order. A candidate may have no extracted attributes. Candidates with empty content are skipped; fitting fails if none have content. Empty queries and queries with no shared words return an empty list. The tokenizer case-folds words and retains hashtags, mentions, and contractions, so lexical retrieval can miss semantically related tweets with different wording.
 
-This follows the paper's content-based retrieval structure, but attribute extraction uses this project's classifier-score deletion heuristic, not the paper's BERT-attention method. Generation is not implemented.
+This follows the paper's content-based retrieval structure, but attribute extraction uses this project's classifier-score deletion heuristic, not the paper's BERT-attention method. Inference generation is not implemented.
