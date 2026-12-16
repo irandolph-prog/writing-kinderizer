@@ -116,3 +116,75 @@ for match in matches:
 Retrieval returns up to `n` `RetrievalMatch` records, ranked by word-level TF-IDF cosine similarity between the source and target skeletons, with ties in input order. Each record contains the original `tweet`, its content `skeleton`, and an `attributes` tuple of removed phrases in their original order. A candidate may have no extracted attributes. Candidates with empty content are skipped; fitting fails if none have content. Empty queries and queries with no shared words return an empty list. The tokenizer case-folds words and retains hashtags, mentions, and contractions, so lexical retrieval can miss semantically related tweets with different wording.
 
 This follows the paper's content-based retrieval structure, but attribute extraction uses this project's classifier-score deletion heuristic, not the paper's BERT-attention method. The retrieval index is composed with the classifier gate and trained reconstruction model by `gst.style_transfer`; this remains a baseline rather than a guarantee of semantic preservation.
+
+## Meaning-preserving rewrite verification
+
+The existing `gst.style_transfer` path is the original gate-and-overlap baseline. For stronger meaning and fluency checks, build `gst.verified_style_transfer.StyleTransferPipeline`. It gates each original tweet first; kind tweets pass through unchanged. Unkind tweets get protected deletion, retrieval from kind training examples, and candidate generation from both G-GST and an instruction-tuned model. A candidate is returned only if protected names/handles, numbers, and negation are retained; bidirectional NLI against the content skeleton passes; fluency is within an in-domain cutoff; and the separate NB kind classifier accepts it. Missing retrieved kind attributes or candidates that fail any check return the original with `no_rewrite`.
+
+```python
+import json
+
+from gst.classifier_artifacts import load_classifiers
+from gst.del_ret_gen import DeleteRetrieveGenerate
+from gst.evaluate_transfer import evaluate_rows, write_review_sheet
+from gst.quality import (
+    CandidateVerifier,
+    CausalLanguageModelFluencyScorer,
+    TransformerEntailmentScorer,
+)
+from gst.train_generator import load_saved_rows
+from gst.verified_style_transfer import (
+    HuggingFaceCandidateGenerator,
+    StyleTransferPipeline,
+)
+
+data_path = "data/raw/toxic-tweets.csv"
+classifier_dir = "data/gst-classifiers"
+with open(f"{classifier_dir}/metadata.json", encoding="utf-8") as source:
+    classifier_metadata = json.load(source)
+with open("data/gst-generator/metadata.json", encoding="utf-8") as source:
+    generator_metadata = json.load(source)
+deletion_settings = generator_metadata["settings"]["deletion"]
+gate, deletion_classifier = load_classifiers(classifier_dir)
+rows = load_saved_rows(data_path, classifier_metadata["split"], include_test=True)
+kind_training = [
+    row["tweet"] for _, row in rows["train"] if row["Toxicity"] == "0"
+]
+kind_validation = [
+    row["tweet"] for _, row in rows["validation"] if row["Toxicity"] == "0"
+]
+drg = DeleteRetrieveGenerate(deletion_classifier, toxic_label=1)
+drg.fit_retrieval(kind_training, **deletion_settings)
+
+fluency = CausalLanguageModelFluencyScorer.from_pretrained("distilgpt2")
+fluency_limit = fluency.calibrate(kind_validation, percentile=95)
+verifier = CandidateVerifier(
+    deletion_classifier,
+    TransformerEntailmentScorer.from_pretrained(),
+    fluency,
+    min_entailment=0.65,
+    max_fluency_loss=fluency_limit,
+)
+pipeline = StyleTransferPipeline(
+    gate,
+    drg,
+    [
+        HuggingFaceCandidateGenerator.from_pretrained(
+            "data/gst-generator/best", mode="g-gst"
+        ),
+        HuggingFaceCandidateGenerator.from_pretrained(
+            "Qwen/Qwen2.5-1.5B-Instruct", mode="instruction"
+        ),
+    ],
+    verifier,
+    deletion_settings=deletion_settings,
+)
+
+report, records = evaluate_rows(rows["test"], pipeline)
+print(report)
+review_mapping = write_review_sheet(records, "data/rewrite-human-review.csv")
+```
+
+Install `requirements-gst.txt` and ensure NumPy/PyMC are available. The first run downloads the configured NLI, fluency, and instruction checkpoints unless cached. The fluency cutoff uses the 95th percentile of validation-kind tweet losses; thresholds are starting points, not guarantees. Evaluation reports gate errors separately from kind pass-through, rewrites, abstentions, and unkind gate pass-throughs. The shuffled review CSV omits model scores and statuses; rate kindness, meaning preservation, and fluency from 1 to 5. Keep the CSV, ratings, and returned `review_mapping` private with the dataset, and do not tune thresholds against test ratings.
+
+The paper supports reconstruction training and attribute-guided generation, but the current deletion step remains NB score-based rather than its BERT-attention Delete Transformer. Protected anchors, independent NLI/fluency filtering, the instruction-model path, and abstention are added safeguards; human review is still needed to assess meaning and coherence.

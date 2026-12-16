@@ -16,8 +16,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 from typing import NamedTuple
 
-
-_WORD_PATTERN = re.compile(r"(?:[#@]\w+|(?<!\w)\w+)(?:['’]\w+)*(?!\w)")
+from gst.text_constraints import protected_word_positions, _WORD_PATTERN
 
 
 class RetrievalMatch(NamedTuple):
@@ -116,8 +115,23 @@ class DeleteRetrieveGenerate:
         )
         return skeleton
 
+    def delete_toks_with_attributes(
+        self,
+        text,
+        max_deletions=3,
+        threshold=0.5,
+        min_gain=0.02,
+        max_span_tokens=3,
+    ):
+        """Return a deletion skeleton and attributes without removing protected content."""
+        return self._delete_toks(
+            text, self.toxic_label, max_deletions, threshold, min_gain,
+            max_span_tokens, protect_content=True,
+        )
+
     def _delete_toks(
-        self, text, label, max_deletions, threshold, min_gain, max_span_tokens
+        self, text, label, max_deletions, threshold, min_gain, max_span_tokens,
+        protect_content=False,
     ):
         """Return the remaining text and removed phrases in their original order."""
         if not isinstance(text, str):
@@ -143,6 +157,7 @@ class DeleteRetrieveGenerate:
         removed_count = 0
         original_spans = list(_WORD_PATTERN.finditer(text))
         positions = list(range(len(original_spans)))
+        protected = protected_word_positions(text) if protect_content else set()
         removed = []
         while removed_count < max_deletions:
             current_score = score_toxicity(current_text, self.toxicity_model, label)
@@ -160,6 +175,11 @@ class DeleteRetrieveGenerate:
                     min(max_span_tokens, remaining_budget, len(spans) - start_index)
                     + 1,
                 ):
+                    if any(
+                        position in protected
+                        for position in positions[start_index:start_index + size]
+                    ):
+                        continue
                     if size > 1 and not current_text[
                         spans[start_index + size - 2].end():
                         spans[start_index + size - 1].start()
@@ -239,7 +259,7 @@ class DeleteRetrieveGenerate:
         for text in candidates:
             skeleton, attributes = self._delete_toks(
                 text, 1 - self.toxic_label, max_deletions, threshold, min_gain,
-                max_span_tokens,
+                max_span_tokens, protect_content=True,
             )
             count = Counter(
                 match.group().casefold() for match in _WORD_PATTERN.finditer(skeleton)

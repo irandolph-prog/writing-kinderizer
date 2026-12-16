@@ -155,6 +155,9 @@ class GeneratorPreparationTests(unittest.TestCase):
             self.assertEqual(set(all_rows), {"train", "validation", "test"})
             for name in rows:
                 self.assertEqual([i for i, _ in rows[name]], split["row_indices"][name])
+            self.assertEqual(
+                [i for i, _ in all_rows["test"]], split["row_indices"]["test"]
+            )
             duplicate_split = json.loads(json.dumps(split))
             source = next(name for name, indices in duplicate_split["row_indices"].items()
                           if 12 in indices)
