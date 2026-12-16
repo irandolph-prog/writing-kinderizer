@@ -1,0 +1,6 @@
+numpy
+pymc
+ipykernel
+torch
+transformers
+pandas

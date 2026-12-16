@@ -1,4 +1,4 @@
-# Install in the existing cs159env alongside its NumPy and PyMC dependencies.
+# Install in the project .venv after requirements.txt.
 torch>=2.2,<3
 transformers==4.46.3
 sentencepiece>=0.2,<1

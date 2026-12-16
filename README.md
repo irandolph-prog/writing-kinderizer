@@ -1,6 +1,16 @@
 # Writing Kinderizer
 
-Collaborators: run [setup_data.ipynb](setup_data.ipynb) to create the local data directories and download the Kaggle dataset before running [train.ipynb](train.ipynb). Clone repo within cs159 server, use kernel `conda activate cs159env`.
+Create and activate a project-local environment from the repository root, then install the base dependencies and register its Jupyter kernel:
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -m ipykernel install --user --name writing-kinderizer --display-name "Python (.venv)"
+```
+
+Select the `Python (.venv)` kernel in the notebooks. Run [setup_data.ipynb](setup_data.ipynb) to create the local data directories and download the Kaggle dataset before running [train.ipynb](train.ipynb). The data setup notebook requires the Kaggle CLI; install it in `.venv` with `python -m pip install kaggle`.
 
 ## Split the dataset
 
@@ -23,7 +33,7 @@ The existing `split_tweets` still returns two lists, but now honors `train_fract
 
 ## Train the gate and deletion classifiers
 
-With the dataset and `cs159env` available, train both classifiers on the three-way split's training rows:
+With the dataset and project `.venv` active, train both classifiers on the three-way split's training rows:
 
 ```sh
 python -m gst.classifier_artifacts --data data/raw/toxic-tweets.csv \
@@ -46,7 +56,7 @@ The gate uses the Bayesian classifier's existing decision rule: unkind probabili
 
 ## Train the guided generator
 
-Install the additional training dependencies in `cs159env` (which must already contain NumPy and PyMC), then use the same CSV and classifier artifacts:
+Install the additional training dependencies in `.venv`, then use the same CSV and classifier artifacts:
 
 ```sh
 python -m pip install -r requirements-gst.txt
@@ -82,7 +92,7 @@ The saved gate returns kind-labeled inputs unchanged. For unkind inputs, the pip
 
 ## Evaluate the delete step
 
-After setting up the dataset and activating `cs159env`, run:
+After setting up the dataset and activating `.venv`, run:
 
 ```sh
 python -m gst.evaluate_delete --limit 100 --seed 25
