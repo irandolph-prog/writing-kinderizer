@@ -124,6 +124,18 @@ print(result.text)
 
 The saved gate returns kind-labeled inputs unchanged. For unkind inputs, the pipeline deletes classifier-selected spans, retrieves kind attributes from training examples, and beam-decodes the reconstruction model. Generated and retrieved candidates must pass the kind gate and retain minimum lexical overlap (default 0.2 multiset Jaccard) with the source skeleton; deletion-only fallbacks must pass the gate. If no candidate passes, it raises `NoKindRewriteError`. The gate and lexical overlap are model checks, not guarantees of human-perceived kindness or meaning. Run [style_transfer.ipynb](style_transfer.ipynb) for held-out checks and a side-by-side sample of up to ten original unkind tweets and gate-accepted rewrites; the originals may contain offensive language.
 
+## Use the Kinderizer GUI
+
+After preparing the classifier and generator artifacts described above, launch the simple web interface from the repository root:
+
+```sh
+python -m pip install -r requirements.txt
+python -m pip install -r requirements-gst.txt
+streamlit run app.py
+```
+
+Enter up to 280 characters and select **Kinderize**. Kind text is returned unchanged. For unkind text, the GUI uses a candidate that passes kindness, meaning-preservation, and fluency checks when available. If every candidate fails, it still shows the highest-ranked candidate as a clearly labeled best-effort rewrite; review it before use. The first run downloads the NLI, fluency, and instruction-model checkpoints and calibrates the fluency cutoff from the saved validation split. If no candidates can be generated at all, the GUI reports that no rewrite is available.
+
 ## Evaluate the delete step
 
 After setting up the dataset and activating `.venv`, run:

@@ -247,12 +247,14 @@ class StyleTransferPipeline:
             for index, assessment in enumerate(assessments)
             if assessment.accepted
         ]
-        if not accepted:
+        if not assessments:
             return RewriteResult(
-                original, "no_rewrite", "no_candidate_passed_quality_checks", assessments
+                original, "no_rewrite", "no_candidates_generated"
             )
+
+        candidates_to_rank = accepted or list(enumerate(assessments))
         _, best = min(
-            accepted,
+            candidates_to_rank,
             key=lambda item: (
                 -item[1].entailment_score,
                 item[1].fluency_loss,
@@ -260,4 +262,11 @@ class StyleTransferPipeline:
                 item[0],
             ),
         )
-        return RewriteResult(best.text, "rewritten", assessments=assessments)
+        if accepted:
+            return RewriteResult(best.text, "rewritten", assessments=assessments)
+        return RewriteResult(
+            best.text,
+            "best_effort",
+            "no_candidate_passed_quality_checks",
+            assessments,
+        )

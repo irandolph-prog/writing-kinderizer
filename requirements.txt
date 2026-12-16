@@ -5,3 +5,4 @@ torch
 transformers
 pandas
 scikit-learn
+streamlit>=1.40,<2

@@ -177,7 +177,7 @@ class StyleTransferTests(unittest.TestCase):
         self.assertEqual(result.text, "an awful sentence")
         self.assertEqual(generator.calls, 0)
 
-    def test_meaning_failure_abstains_and_returns_original(self):
+    def test_meaning_failure_returns_best_effort_candidate(self):
         probability = lambda text: (
             0.9 if "awful" in text else (0.1 if "kind" in text else 0.5)
         )
@@ -188,10 +188,50 @@ class StyleTransferTests(unittest.TestCase):
         )
         original = "NASA did not launch 3 awful rockets"
         result = pipeline.transfer(original)
-        self.assertEqual(result.status, "no_rewrite")
+        self.assertEqual(result.status, "best_effort")
         self.assertEqual(result.reason, "no_candidate_passed_quality_checks")
-        self.assertEqual(result.text, original)
+        self.assertEqual(result.text, "NASA launched 3 rockets")
         self.assertIn("negation", result.assessments[0].reasons[0])
+
+    def test_no_generated_candidates_reports_no_rewrite(self):
+        probability = lambda text: (
+            0.9 if "awful" in text else (0.1 if "kind" in text else 0.5)
+        )
+        drg, classifier = self.make_drg(probability)
+        pipeline = StyleTransferPipeline(
+            Gate(), drg, [FixedGenerator([])], self.make_verifier(classifier)
+        )
+
+        result = pipeline.transfer("NASA did not launch 3 awful rockets")
+
+        self.assertEqual(result.status, "no_rewrite")
+        self.assertEqual(result.reason, "no_candidates_generated")
+
+    def test_best_effort_selects_the_best_scoring_rejected_candidate(self):
+        probability = lambda text: (
+            0.9 if "awful" in text else (0.1 if "kind" in text else 0.5)
+        )
+        drg, classifier = self.make_drg(probability)
+        verifier = CandidateVerifier(
+            classifier,
+            FixedEntailment(),
+            MappedFluency(),
+            min_entailment=0.65,
+            max_fluency_loss=0.5,
+        )
+        generator = FixedGenerator([
+            "NASA did not launch 3 rockets clearly",
+            "NASA did not launch 3 rockets",
+        ])
+        pipeline = StyleTransferPipeline(
+            Gate(), drg, [generator], verifier
+        )
+
+        result = pipeline.transfer("NASA did not launch 3 awful rockets")
+
+        self.assertEqual(result.status, "best_effort")
+        self.assertEqual(result.text, "NASA did not launch 3 rockets")
+        self.assertTrue(all(not item.accepted for item in result.assessments))
 
     def test_best_candidate_is_selected_after_all_quality_checks(self):
         probability = lambda text: (
