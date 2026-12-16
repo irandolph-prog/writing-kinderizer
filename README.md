@@ -122,7 +122,7 @@ result = pipeline.transfer("A tweet to transform")
 print(result.text)
 ```
 
-The saved gate returns kind-labeled inputs unchanged. For unkind inputs, the pipeline deletes classifier-selected spans, retrieves kind attributes from training examples, and beam-decodes the reconstruction model. Generated and retrieved candidates must pass the kind gate and retain minimum lexical overlap (default 0.2 multiset Jaccard) with the source skeleton; deletion-only fallbacks must pass the gate. If no candidate passes, it raises `NoKindRewriteError`. The gate and lexical overlap are model checks, not guarantees of human-perceived kindness or meaning. Run [style_transfer.ipynb](style_transfer.ipynb) for the held-out end-to-end checks; it prints no original unkind example.
+The saved gate returns kind-labeled inputs unchanged. For unkind inputs, the pipeline deletes classifier-selected spans, retrieves kind attributes from training examples, and beam-decodes the reconstruction model. Generated and retrieved candidates must pass the kind gate and retain minimum lexical overlap (default 0.2 multiset Jaccard) with the source skeleton; deletion-only fallbacks must pass the gate. If no candidate passes, it raises `NoKindRewriteError`. The gate and lexical overlap are model checks, not guarantees of human-perceived kindness or meaning. Run [style_transfer.ipynb](style_transfer.ipynb) for held-out checks and a side-by-side sample of up to ten original unkind tweets and gate-accepted rewrites; the originals may contain offensive language.
 
 ## Evaluate the delete step
 
