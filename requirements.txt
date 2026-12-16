@@ -4,3 +4,4 @@ ipykernel
 torch
 transformers
 pandas
+scikit-learn

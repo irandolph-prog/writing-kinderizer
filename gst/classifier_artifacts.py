@@ -1,7 +1,9 @@
 """Train and persist the gate and deletion classifiers on the training split."""
 
 import argparse
+import csv
 import hashlib
+import io
 import json
 import math
 import platform
@@ -15,6 +17,17 @@ import numpy as np
 from classifiers.bayesian_nb_kind_class import BayesianNaiveBayesKindClassifier
 from classifiers.nb_kind_class import NaiveBayesKindClassifier
 from train_split import DEFAULT_PATH, split_tweets_three_way
+
+
+DEFAULT_PARALLEL_PATH = "data/raw/paradetox.tsv"
+PARADETOX_REPOSITORY = "https://github.com/s-nlp/paradetox"
+PARADETOX_REVISION = "d97b17d0813539cf05c74f9cdb5e66372704ca57"
+PARADETOX_DATA_URL = (
+    "https://raw.githubusercontent.com/s-nlp/paradetox/"
+    f"{PARADETOX_REVISION}/paradetox/paradetox.tsv"
+)
+PARADETOX_SHA256 = "6e5e80def7deaf4a3410f7de6c638c13f100ce5ece09ee84a47f6f14ab69a0cd"
+PARADETOX_COLUMNS = ("toxic", "neutral1", "neutral2", "neutral3")
 
 
 def classify_original(gate, text):
@@ -38,6 +51,59 @@ def _sha256(path):
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def load_parallel_messages(data_path):
+    """Flatten each toxic source and each nonempty neutral rewrite into labeled messages."""
+    data_path = Path(data_path)
+    data = data_path.read_bytes()
+    source_hash = hashlib.sha256(data).hexdigest()
+    reader = csv.DictReader(
+        io.StringIO(data.decode("utf-8-sig"), newline=""), delimiter="\t"
+    )
+    if (reader.fieldnames is None or len(reader.fieldnames) != len(PARADETOX_COLUMNS)
+            or set(reader.fieldnames) != set(PARADETOX_COLUMNS)):
+        raise ValueError(f"parallel TSV must contain columns {PARADETOX_COLUMNS!r}")
+
+    texts, labels = [], []
+    source_rows = 0
+    label_counts = {0: 0, 1: 0}
+    for row_index, row in enumerate(reader):
+        if None in row or any(not isinstance(row.get(name), str) for name in PARADETOX_COLUMNS):
+            raise ValueError(f"row {row_index + 2} must contain exactly four TSV fields")
+        toxic = row["toxic"].strip()
+        if not toxic:
+            raise ValueError(f"row {row_index + 2} has an empty toxic message")
+        source_rows += 1
+        texts.append(toxic)
+        labels.append(1)
+        label_counts[1] += 1
+        for column in PARADETOX_COLUMNS[1:]:
+            neutral = row[column].strip()
+            if neutral:
+                texts.append(neutral)
+                labels.append(0)
+                label_counts[0] += 1
+    if not source_rows:
+        raise ValueError("parallel TSV contains no source messages")
+
+    is_pinned_release = source_hash == PARADETOX_SHA256
+    provenance = {
+        "source": str(data_path),
+        "source_sha256": source_hash,
+        "upstream_repository": PARADETOX_REPOSITORY if is_pinned_release else None,
+        "upstream_revision": PARADETOX_REVISION if is_pinned_release else None,
+        "upstream_url": PARADETOX_DATA_URL if is_pinned_release else None,
+        "columns": list(PARADETOX_COLUMNS),
+        "source_rows": source_rows,
+        "messages": {
+            "kind": label_counts[0],
+            "unkind": label_counts[1],
+            "total": len(texts),
+        },
+        "label_mapping": {"toxic": 1, "neutral": 0},
+    }
+    return texts, labels, provenance
 
 
 def _save_deletion_model(model, path):
@@ -124,8 +190,9 @@ def _load_gate(path, config):
 def train_classifiers(
     data_path, output_dir, *, split_seed=25, train_fraction=0.8,
     validation_fraction=0.1, model_seed=25, draws=32,
+    parallel_data_path=DEFAULT_PARALLEL_PATH,
 ):
-    """Fit separate models on the three-way split's training rows and save them."""
+    """Fit classifiers on the original training split and flattened ParaDetox messages."""
     if isinstance(model_seed, bool) or not isinstance(model_seed, int) or model_seed < 0:
         raise ValueError("model_seed must be a nonnegative integer")
     output_dir = Path(output_dir)
@@ -137,6 +204,14 @@ def train_classifiers(
     )
     texts = [row["tweet"] for row in splits.train]
     labels = [int(row["Toxicity"]) for row in splits.train]
+    original_train_count = len(texts)
+    parallel_provenance = None
+    if parallel_data_path is not None:
+        parallel_texts, parallel_labels, parallel_provenance = load_parallel_messages(
+            parallel_data_path
+        )
+        texts.extend(parallel_texts)
+        labels.extend(parallel_labels)
     gate = BayesianNaiveBayesKindClassifier(n_samples=draws, random_seed=model_seed)
     deletion = NaiveBayesKindClassifier()
     gate.fit(texts, labels)
@@ -151,6 +226,16 @@ def train_classifiers(
         "version": 1,
         "labels": {"kind": 0, "unkind": 1},
         "split": splits.provenance,
+        "training_data": {
+            "original_training_rows": original_train_count,
+            "original_training_sha256": splits.provenance["source_sha256"],
+            "paradetox": parallel_provenance,
+            "combined_examples": len(texts),
+            "combined_label_counts": {
+                "kind": labels.count(0),
+                "unkind": labels.count(1),
+            },
+        },
         "gate": {
             "alpha": gate.alpha, "class_alpha": gate.class_alpha,
             "n_samples": gate.n_samples, "random_seed": gate.random_seed,
@@ -198,14 +283,20 @@ def main(argv=None):
     parser.add_argument("--validation-fraction", type=float, default=0.1)
     parser.add_argument("--model-seed", type=int, default=25)
     parser.add_argument("--draws", type=int, default=32)
+    parser.add_argument("--parallel-data", default=DEFAULT_PARALLEL_PATH)
     args = parser.parse_args(argv)
     metadata = train_classifiers(
         args.data, args.output_dir, split_seed=args.split_seed,
         train_fraction=args.train_fraction, validation_fraction=args.validation_fraction,
         model_seed=args.model_seed, draws=args.draws,
+        parallel_data_path=args.parallel_data,
     )
-    print(f"Saved classifiers trained on {len(metadata['split']['row_indices']['train'])} tweets "
-          f"to {args.output_dir}")
+    print(
+        f"Saved classifiers trained on "
+        f"{metadata['training_data']['original_training_rows']} original tweets and "
+        f"{metadata['training_data']['paradetox']['messages']['total']} ParaDetox messages "
+        f"to {args.output_dir}"
+    )
 
 
 if __name__ == "__main__":

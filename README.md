@@ -1,16 +1,33 @@
 # Writing Kinderizer
 
-Create and activate a project-local environment from the repository root, then install the base dependencies and register its Jupyter kernel:
+Create and activate a project-local environment from the repository root, then install the project and training dependencies and register its Jupyter kernel:
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+python -m pip install -r requirements-gst.txt
 python -m ipykernel install --user --name writing-kinderizer --display-name "Python (.venv)"
 ```
 
-Select the `Python (.venv)` kernel in the notebooks. Run [setup_data.ipynb](setup_data.ipynb) to create the local data directories and download the Kaggle dataset before running [train.ipynb](train.ipynb). The data setup notebook requires the Kaggle CLI; install it in `.venv` with `python -m pip install kaggle`.
+Select the `Python (.venv)` kernel in the notebooks. Install the Kaggle CLI with `python -m pip install kaggle`, configure Kaggle authentication, then run [setup_data.ipynb](setup_data.ipynb) from the repository root. It downloads both datasets needed by the new stack. Follow the classifier, generator, and fine-tuning commands below in order. [train.ipynb](train.ipynb) is an optional classifier comparison notebook; it is not required for the saved GST pipeline.
+
+## Download ParaDetox
+
+Classifier training also uses the ParaDetox parallel detoxification dataset from [s-nlp/paradetox](https://github.com/s-nlp/paradetox). The setup notebook downloads the pinned TSV under ignored `data/` (it is not committed). To download or verify it manually:
+
+```sh
+mkdir -p data/raw
+curl -L --fail \
+  https://raw.githubusercontent.com/s-nlp/paradetox/d97b17d0813539cf05c74f9cdb5e66372704ca57/paradetox/paradetox.tsv \
+  --output data/raw/paradetox.tsv
+printf '%s  %s\n' \
+  '6e5e80def7deaf4a3410f7de6c638c13f100ce5ece09ee84a47f6f14ab69a0cd' \
+  'data/raw/paradetox.tsv' | sha256sum --check
+```
+
+The upstream commit and the SHA-256 of the downloaded file are also recorded in the classifier artifact metadata.
 
 ## Split the dataset
 
@@ -33,21 +50,23 @@ The existing `split_tweets` still returns two lists, but now honors `train_fract
 
 ## Train the gate and deletion classifiers
 
-With the dataset and project `.venv` active, train both classifiers on the three-way split's training rows:
+With both datasets and project `.venv` active, train both classifiers on the three-way split's original training rows plus every ParaDetox message:
 
 ```sh
 python -m gst.classifier_artifacts --data data/raw/toxic-tweets.csv \
-  --output-dir data/gst-classifiers --split-seed 25 --model-seed 25 --draws 32
+  --parallel-data data/raw/paradetox.tsv \
+  --output-dir data/gst-classifiers-paradetox \
+  --split-seed 25 --model-seed 25 --draws 32
 ```
 
-The output directory must not already exist. It contains separate `gate.npz` and `deletion.json` model files and a `metadata.json` file with their checksums, parameters, package versions, and complete split provenance. The artifacts contain learned vocabulary and may be sensitive. Posterior draws can be memory-intensive; `--draws` controls their number. If saving fails, the incomplete output directory must be removed or a different output path selected before retrying.
+Each toxic source is labeled unkind (1); every nonempty `neutral1`, `neutral2`, and `neutral3` rewrite is added as a separate kind example (0). All ParaDetox messages are used for fitting; the original Toxic Tweets validation and test partitions remain excluded. The output directory must not already exist. It contains separate `gate.npz` and `deletion.json` model files and a `metadata.json` file with their checksums, parameters, package versions, original split provenance, ParaDetox file checksum, label mapping, and message counts. The artifacts contain learned vocabulary and may be sensitive. Posterior draws can be memory-intensive; `--draws` controls their number. If saving fails, the incomplete output directory must be removed or a different output path selected before retrying.
 
 Load the fitted models and classify the original tweet as follows:
 
 ```python
 from gst.classifier_artifacts import classify_original, load_classifiers
 
-gate, deletion_classifier = load_classifiers("data/gst-classifiers")
+gate, deletion_classifier = load_classifiers("data/gst-classifiers-paradetox")
 label = classify_original(gate, "Your original tweet")
 # 0 = kind; 1 = unkind
 ```
@@ -61,7 +80,8 @@ Install the additional training dependencies in `.venv`, then use the same CSV a
 ```sh
 python -m pip install -r requirements-gst.txt
 python -m gst.train_generator --data data/raw/toxic-tweets.csv \
-  --classifier-dir data/gst-classifiers --output-dir data/gst-generator
+  --classifier-dir data/gst-classifiers-paradetox \
+  --output-dir data/gst-generator-paradetox-base
 ```
 
 By default this downloads the pretrained Hugging Face `openai-gpt` GPT-1 checkpoint and its BPE tokenizer; it is not an OpenAI API model. Its fast tokenizer lowercases text, so capitalization is not preserved in the reconstruction target. The first run needs access to the checkpoint or a populated local Hugging Face cache. `--model` can specify a local GPT-1 checkpoint. Training uses CUDA if available, otherwise CPU. See `python -m gst.train_generator --help` for training and deletion settings; use the same deletion settings when subsequently preparing retrieval and inference inputs.
@@ -72,17 +92,31 @@ The format is `[ATTRS] attributes [CONT_START] skeleton [START] original tweet [
 
 The output directory must be new. `best/` contains the model and tokenizer selected by minimum token-weighted validation reconstruction loss; `metadata.json` records split and classifier provenance, settings, extraction and replacement counts, and epoch losses. The split and model artifacts can contain sensitive dataset-derived information. If training fails after creating the directory, select a new output path or remove the incomplete directory before retrying. Seeds control sampling and initialization, but hardware and PyTorch operations can affect exact reproducibility. Training itself is reconstruction-only; the next section composes the trained pieces for inference.
 
+## Fine-tune on parallel neutral rewrites
+
+The downloaded ParaDetox TSV has a toxic source and up to three neutral rewrites per row. Fine-tune the matching base generator and save a separate checkpoint:
+
+```sh
+python -m gst.finetune_parallel \
+  --parallel-data data/raw/paradetox.tsv \
+  --classifier-dir data/gst-classifiers-paradetox \
+  --base-generator-dir data/gst-generator-paradetox-base \
+  --output-dir data/gst-generator-paradetox-v2
+```
+
+The fine-tuner requires classifier artifacts compatible with the base generator. It splits by normalized toxic source before expanding rewrites, so alternatives for a source stay within one partition. Training inputs use the same generator prompt as inference: a skeleton extracted from the toxic source and attributes extracted from each neutral target. Validation loss selects `best/`; held-out loss and the kind gate's reference acceptance rate are reported in `metadata.json`. Because the classifier trainer fits on all ParaDetox messages, that gate rate is in-sample when the same TSV is used; treat it as a diagnostic, not an independent quality score. The output is a normal generator artifact and can be passed as `generator_dir` to `load_style_transfer`. Keep the parallel data, split metadata, and resulting checkpoint private with the other dataset-derived artifacts.
+
 ## Run style transfer
 
-After creating both artifact directories above, load the integrated pipeline:
+After training the ParaDetox-augmented classifiers, base generator, and fine-tuned generator, load the integrated pipeline:
 
 ```python
 from gst.style_transfer import load_style_transfer
 
 pipeline = load_style_transfer(
     "data/raw/toxic-tweets.csv",
-    "data/gst-classifiers",
-    "data/gst-generator",
+    "data/gst-classifiers-paradetox",
+    "data/gst-generator-paradetox-v2",
 )
 result = pipeline.transfer("A tweet to transform")
 print(result.text)
@@ -149,10 +183,10 @@ from gst.verified_style_transfer import (
 )
 
 data_path = "data/raw/toxic-tweets.csv"
-classifier_dir = "data/gst-classifiers"
+classifier_dir = "data/gst-classifiers-paradetox"
 with open(f"{classifier_dir}/metadata.json", encoding="utf-8") as source:
     classifier_metadata = json.load(source)
-with open("data/gst-generator/metadata.json", encoding="utf-8") as source:
+with open("data/gst-generator-paradetox-v2/metadata.json", encoding="utf-8") as source:
     generator_metadata = json.load(source)
 deletion_settings = generator_metadata["settings"]["deletion"]
 gate, deletion_classifier = load_classifiers(classifier_dir)
@@ -180,7 +214,7 @@ pipeline = StyleTransferPipeline(
     drg,
     [
         HuggingFaceCandidateGenerator.from_pretrained(
-            "data/gst-generator/best", mode="g-gst"
+            "data/gst-generator-paradetox-v2/best", mode="g-gst"
         ),
         HuggingFaceCandidateGenerator.from_pretrained(
             "Qwen/Qwen2.5-1.5B-Instruct", mode="instruction"

@@ -23,6 +23,7 @@ if HAS_DEPENDENCIES:
         _save_gate,
         classify_original,
         load_classifiers,
+        load_parallel_messages,
         train_classifiers,
     )
     from train_split import split_tweets_three_way
@@ -45,11 +46,51 @@ class ClassifierArtifactTests(unittest.TestCase):
                         "Toxicity": label,
                         "tweet": f"class{label} token{label}x{index}",
                     })
+        self.parallel = self.root / "paradetox.tsv"
+        with self.parallel.open("w", encoding="utf-8", newline="") as output:
+            writer = csv.DictWriter(
+                output, fieldnames=["toxic", "neutral1", "neutral2", "neutral3"],
+                delimiter="\t",
+            )
+            writer.writeheader()
+            writer.writerows([
+                {"toxic": "parallel toxic unique", "neutral1": "parallel kind unique",
+                 "neutral2": "alternate kind unique", "neutral3": ""},
+                {"toxic": "second toxic unique", "neutral1": "",
+                 "neutral2": "second kind unique", "neutral3": ""},
+            ])
+
+    def test_parallel_loader_flattens_each_nonempty_message_with_expected_label(self):
+        texts, labels, provenance = load_parallel_messages(self.parallel)
+
+        self.assertEqual(texts, [
+            "parallel toxic unique", "parallel kind unique", "alternate kind unique",
+            "second toxic unique", "second kind unique",
+        ])
+        self.assertEqual(labels, [1, 0, 0, 1, 0])
+        self.assertEqual(provenance["source_rows"], 2)
+        self.assertEqual(provenance["messages"], {
+            "kind": 3, "unkind": 2, "total": 5,
+        })
+        self.assertEqual(provenance["label_mapping"], {"toxic": 1, "neutral": 0})
+        self.assertIsNone(provenance["upstream_revision"])
+
+    def test_parallel_loader_rejects_malformed_rows(self):
+        malformed = self.root / "malformed.tsv"
+        malformed.write_text("toxic\tneutral1\tneutral2\tneutral3\nbad\tgood\n",
+                             encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "exactly four TSV fields"):
+            load_parallel_messages(malformed)
 
     def test_round_trip_uses_only_training_rows_and_preserves_predictions(self):
         splits = split_tweets_three_way(self.data, rand=7)
         texts = [row["tweet"] for row in splits.train]
         labels = [int(row["Toxicity"]) for row in splits.train]
+        parallel_texts, parallel_labels, parallel_provenance = load_parallel_messages(
+            self.parallel
+        )
+        texts.extend(parallel_texts)
+        labels.extend(parallel_labels)
         originals = ["class0 token0x1", "class1 token1x1", "unseen"]
         expected_gate = BayesianNaiveBayesKindClassifier(
             n_samples=3, random_seed=11
@@ -57,10 +98,17 @@ class ClassifierArtifactTests(unittest.TestCase):
         expected_deletion = NaiveBayesKindClassifier().fit(texts, labels)
 
         metadata = train_classifiers(
-            self.data, self.output, split_seed=7, model_seed=11, draws=3
+            self.data, self.output, split_seed=7, model_seed=11, draws=3,
+            parallel_data_path=self.parallel,
         )
         gate, deletion = load_classifiers(self.output)
         self.assertEqual(metadata["split"], splits.provenance)
+        self.assertEqual(metadata["training_data"]["paradetox"], parallel_provenance)
+        self.assertEqual(
+            metadata["training_data"]["combined_examples"],
+            len(splits.train) + len(parallel_texts),
+        )
+        self.assertIn("parallel", gate._vocabulary)
         self.assertEqual(metadata["gate"]["random_seed"], 11)
         self.assertEqual(metadata["gate"]["n_samples"], 3)
         np.testing.assert_array_equal(
@@ -73,7 +121,9 @@ class ClassifierArtifactTests(unittest.TestCase):
             self.assertNotIn(unique_token, deletion._vocabulary)
         self.assertEqual(json.loads((self.output / "metadata.json").read_text()), metadata)
         with self.assertRaises(FileExistsError):
-            train_classifiers(self.data, self.output, draws=3)
+            train_classifiers(
+                self.data, self.output, draws=3, parallel_data_path=self.parallel
+            )
 
     def test_single_draw_and_empty_vocabulary_round_trip(self):
         for index, texts in enumerate((["good", "bad"], ["!", "?"])):
@@ -108,7 +158,9 @@ class ClassifierArtifactTests(unittest.TestCase):
             classify_original(gate, " ")
 
     def test_detects_mismatched_artifacts(self):
-        train_classifiers(self.data, self.output, draws=2)
+        train_classifiers(
+            self.data, self.output, draws=2, parallel_data_path=self.parallel
+        )
         with (self.output / "deletion.json").open("a", encoding="utf-8") as output:
             output.write(" ")
         with self.assertRaisesRegex(ValueError, "checksum mismatch"):
@@ -117,7 +169,8 @@ class ClassifierArtifactTests(unittest.TestCase):
     def test_cli_writes_loadable_artifacts(self):
         subprocess.run(
             [sys.executable, "-m", "gst.classifier_artifacts", "--data", str(self.data),
-             "--output-dir", str(self.output), "--draws", "1"],
+             "--output-dir", str(self.output), "--draws", "1",
+             "--parallel-data", str(self.parallel)],
             check=True, capture_output=True, text=True,
         )
         gate, deletion = load_classifiers(self.output)

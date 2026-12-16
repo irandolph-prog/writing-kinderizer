@@ -224,7 +224,9 @@ class GeneratorSmokeTests(unittest.TestCase):
                     for index in range(10):
                         writer.writerow({"Toxicity": label, "tweet": f"word{label} {index}"})
             classifiers = root / "classifiers"
-            train_classifiers(data, classifiers, draws=1)
+            train_classifiers(
+                data, classifiers, draws=1, parallel_data_path=None
+            )
             output = root / "generator"
             result = train_generator(data, classifiers, output, model_name=str(checkpoint),
                                      epochs=2, batch_size=4, max_length=64)
